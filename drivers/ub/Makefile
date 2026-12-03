@@ -7,4 +7,5 @@ obj-$(CONFIG_UB_UBASE) += ubase/
 obj-$(CONFIG_UB_CDMA) += cdma/
 obj-$(CONFIG_UB_URMA) += urma/
 obj-$(CONFIG_UB_UDMA) += urma/hw/udma/
+obj-$(CONFIG_UB_SUDMA) += urma/hw/sudma/
 obj-$(CONFIG_UB_SENTRY) += sentry/

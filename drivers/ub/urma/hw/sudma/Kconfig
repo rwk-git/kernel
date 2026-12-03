@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config UB_SUDMA
+	tristate "Software UDMA (QEMU ub-sudma) driver"
+	depends on UB_URMA && PCI
+	default n
+	help
+	  ubcore provider for the "ub-sudma" PCI device emulated by QEMU,
+	  which gives URMA (jetty messaging and remote read/write) to
+	  emulated UB-MEM guests. Say N unless you run such a guest.
