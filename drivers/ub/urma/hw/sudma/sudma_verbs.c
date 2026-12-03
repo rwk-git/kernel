@@ -189,6 +189,17 @@ static int sudma_free_ucontext(struct ubcore_ucontext *uctx)
 	return 0;
 }
 
+/*
+ * Providing this op makes uburma skip its module reference counting,
+ * which in 26.09 takes a reference only for providers without an owner
+ * but drops one for providers with an owner (uburma_open() and
+ * uburma_release_file()), underflowing on every close. The doorbell
+ * mappings need no teardown: they stay valid while the device exists.
+ */
+static void sudma_disassociate_ucontext(struct ubcore_ucontext *uctx)
+{
+}
+
 static int sudma_mmap(struct ubcore_ucontext *uctx, struct vm_area_struct *vma)
 {
 	struct sudma_dev *sdev = to_sdev(uctx->ub_dev);
@@ -962,6 +973,7 @@ struct ubcore_ops sudma_ops = {
 	.alloc_ucontext = sudma_alloc_ucontext,
 	.free_ucontext = sudma_free_ucontext,
 	.mmap = sudma_mmap,
+	.disassociate_ucontext = sudma_disassociate_ucontext,
 	.alloc_token_id = sudma_alloc_token_id,
 	.free_token_id = sudma_free_token_id,
 	.register_seg = sudma_register_seg,
