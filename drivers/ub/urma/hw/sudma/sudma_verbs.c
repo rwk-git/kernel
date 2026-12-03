@@ -320,6 +320,104 @@ static int sudma_seg_pin_kernel(struct sudma_dev *sdev, struct sudma_seg *seg,
 	return 0;
 }
 
+/*
+ * Page frame of user address @addr in a VM_PFNMAP mapping, which
+ * get_user_pages() refuses: OBMM shared memory (/dev/obmm_shmdev) is
+ * mapped that way, possibly with 2 MiB entries that follow_pte() does not
+ * handle. Called with the mmap lock held.
+ */
+static int sudma_pfnmap_pfn(struct mm_struct *mm, unsigned long addr,
+			    unsigned long *pfn)
+{
+	spinlock_t *ptl;
+	pte_t *ptep;
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd, pmdv;
+
+	pgd = pgd_offset(mm, addr);
+	if (pgd_none(*pgd) || pgd_bad(*pgd))
+		return -EFAULT;
+	p4d = p4d_offset(pgd, addr);
+	if (p4d_none(*p4d) || p4d_bad(*p4d))
+		return -EFAULT;
+	pud = pud_offset(p4d, addr);
+	if (pud_none(*pud))
+		return -EFAULT;
+	if (pud_leaf(*pud)) {
+		*pfn = pud_pfn(*pud) + ((addr & ~PUD_MASK) >> PAGE_SHIFT);
+		return 0;
+	}
+	pmd = pmd_offset(pud, addr);
+	pmdv = READ_ONCE(*pmd);
+	if (pmd_none(pmdv))
+		return -EFAULT;
+	if (pmd_leaf(pmdv)) {
+		*pfn = pmd_pfn(pmdv) + ((addr & ~PMD_MASK) >> PAGE_SHIFT);
+		return 0;
+	}
+	if (follow_pte(mm, addr, &ptep, &ptl))
+		return -EFAULT;
+	*pfn = pte_pfn(ptep_get(ptep));
+	pte_unmap_unlock(ptep, ptl);
+	return 0;
+}
+
+/*
+ * Map user memory that get_user_pages() refuses because it is VM_PFNMAP
+ * (OBMM shared memory). The pages are not pinned: the application must
+ * unregister the segment before unmapping the memory. Memory of other
+ * nodes (imported UB-MEM windows, not RAM here) is refused.
+ */
+static int sudma_seg_pin_pfnmap(struct sudma_dev *sdev, struct sudma_seg *seg,
+				u64 va, u64 len)
+{
+	struct mm_struct *mm = current->mm;
+	u64 start = va & PAGE_MASK;
+	u32 n = DIV_ROUND_UP(va + len - start, PAGE_SIZE), i;
+	int ret = 0;
+
+	seg->kpages = kcalloc(n, sizeof(*seg->kpages), GFP_KERNEL);
+	seg->kdma = kcalloc(n, sizeof(*seg->kdma), GFP_KERNEL);
+	if (!seg->kpages || !seg->kdma)
+		return -ENOMEM;
+
+	mmap_read_lock(mm);
+	for (i = 0; i < n; i++) {
+		unsigned long addr = start + (u64)i * PAGE_SIZE;
+		struct vm_area_struct *vma = vma_lookup(mm, addr);
+		unsigned long pfn;
+
+		if (!vma || !(vma->vm_flags & VM_PFNMAP)) {
+			ret = -EFAULT;
+			break;
+		}
+		if (sudma_pfnmap_pfn(mm, addr, &pfn)) {
+			/* not populated yet: fault it in, then look again */
+			if (fixup_user_fault(mm, addr, FAULT_FLAG_WRITE, NULL) ||
+			    sudma_pfnmap_pfn(mm, addr, &pfn)) {
+				ret = -EFAULT;
+				break;
+			}
+		}
+		if (!pfn_valid(pfn)) {
+			ret = -EOPNOTSUPP;
+			break;
+		}
+		seg->kpages[i] = pfn_to_page(pfn);
+		seg->kdma[i] = dma_map_page(&sdev->pdev->dev, seg->kpages[i], 0,
+					    PAGE_SIZE, DMA_BIDIRECTIONAL);
+		if (dma_mapping_error(&sdev->pdev->dev, seg->kdma[i])) {
+			ret = -ENOMEM;
+			break;
+		}
+		seg->nr_kpages = i + 1;
+	}
+	mmap_read_unlock(mm);
+	return ret;
+}
+
 static struct ubcore_target_seg *
 sudma_register_seg(struct ubcore_device *dev, struct ubcore_seg_cfg *cfg,
 		   struct ubcore_udata *udata)
@@ -348,9 +446,10 @@ sudma_register_seg(struct ubcore_device *dev, struct ubcore_seg_cfg *cfg,
 	if (sudma_is_user(udata)) {
 		seg->umem = ubcore_umem_get(dev, cfg->va, cfg->len, flag);
 		if (IS_ERR_OR_NULL(seg->umem)) {
-			ret = seg->umem ? PTR_ERR(seg->umem) : -ENOMEM;
 			seg->umem = NULL;
-			goto err;
+			ret = sudma_seg_pin_pfnmap(sdev, seg, cfg->va, cfg->len);
+			if (ret)
+				goto err;
 		}
 	} else {
 		ret = sudma_seg_pin_kernel(sdev, seg, cfg->va, cfg->len);
