@@ -624,6 +624,9 @@ static int ubcore_alloc_hash_tables(struct ubcore_device *dev)
 
 	ubcore_update_hash_tables_size(&dev->attr.dev_cap);
 	for (i = 0; i < ARRAY_SIZE(g_ht_params); i++) {
+		/* Tables this version doesn't use have no parameters. */
+		if (g_ht_params[i].size == 0)
+			continue;
 		ret = ubcore_hash_table_alloc(&dev->ht[i], &g_ht_params[i]);
 		if (ret != 0) {
 			ubcore_log_err("alloc hash tables failed.\n");
